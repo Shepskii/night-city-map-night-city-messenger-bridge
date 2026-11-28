@@ -40,6 +40,28 @@ export function splitReward(amount, actors, perCharacter) {
   return actors.map((actor, index) => ({ actor, amount: base + (index < remainder ? 1 : 0) }));
 }
 
+// ── Completion payments ──────────────────────────────────────────────────────
+
+// The shares still to pay for a pending completion: those whose character has not been paid yet.
+export function stillOwed(entry, shares) {
+  const paid = new Set(entry?.paidActorIds ?? []);
+  return shares.filter((share) => !paid.has(share.actor.id));
+}
+
+/**
+ * What a payment attempt means for its pending completion. Paid when no one is left unpaid: the
+ * completion is cleared. Otherwise it stays pending with who was paid, to be retried at the next
+ * due check, and the GM is told once.
+ * @param {object} entry - the pending completion; not changed
+ * @param {{paid: string[], failed: object[]}} result - actor ids paid this attempt, and the shares that failed
+ * @returns {{entry: object|null, tellGM: boolean}} the completion to keep (null to clear it), and whether to tell the GM
+ */
+export function settlePayment(entry, { paid = [], failed = [] }) {
+  if (!failed.length) return { entry: null, tellGM: false };
+  const paidActorIds = [...new Set([...(entry.paidActorIds ?? []), ...paid])];
+  return { entry: { ...entry, paidActorIds, gmTold: true }, tellGM: !entry.gmTold };
+}
+
 // ── Gigs ─────────────────────────────────────────────────────────────────────
 
 /**

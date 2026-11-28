@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   mailSubject, pushTargets,
-  isPerCharacterReward, parseReward, riskLevel, splitReward,
+  isPerCharacterReward, parseReward, riskLevel, splitReward, stillOwed, settlePayment,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
 } from "../scripts/logic.js";
 
@@ -41,6 +41,46 @@ test("rewards: a team total splits evenly, the remainder one eddie at a time", (
 test("rewards: the risk band follows the payout", () => {
   assert.deepEqual(["150 eb", "200 eb", "400 eb", "1,000 eb", "1,001 eb", "A favour"].map(riskLevel),
     ["Low / Light", "Low / Light", "Moderate / Standard", "High / Hard", "Extreme / Deadly", "Unrated"]);
+});
+
+// ── Completion payments ─────────────────────────────────────────────────────
+
+const pending = (extra = {}) => ({ gig: gig("g", "done"), fixerId: "f", actorIds: ["a", "b"], noticeSent: true, ...extra });
+const share = (actor, amount) => ({ actor: { id: actor, name: actor.toUpperCase() }, amount });
+
+test("a payment that goes through to everyone clears the completion, with no message", () => {
+  assert.deepEqual(settlePayment(pending(), { paid: ["a", "b"], failed: [] }), { entry: null, tellGM: false });
+});
+
+test("a first failure keeps the completion pending, records who was paid, and tells the GM", () => {
+  const failed = [{ actorId: "b", name: "B", amount: 500 }];
+  const out = settlePayment(pending(), { paid: ["a"], failed });
+  assert.equal(out.tellGM, true);
+  assert.deepEqual(out.entry, { ...pending(), paidActorIds: ["a"], gmTold: true });
+});
+
+test("a repeated failure stays pending without telling the GM again", () => {
+  const entry = pending({ paidActorIds: ["a"], gmTold: true });
+  const out = settlePayment(entry, { paid: [], failed: [{ actorId: "b", name: "B", amount: 500 }] });
+  assert.equal(out.tellGM, false);
+  assert.deepEqual(out.entry, entry);
+});
+
+test("success after a failure clears the completion, with no further message", () => {
+  const entry = pending({ paidActorIds: ["a"], gmTold: true });
+  assert.deepEqual(settlePayment(entry, { paid: ["b"], failed: [] }), { entry: null, tellGM: false });
+});
+
+test("the input completion is not changed", () => {
+  const entry = pending();
+  settlePayment(entry, { paid: ["a"], failed: [{ actorId: "b", name: "B", amount: 1 }] });
+  assert.deepEqual(entry, pending());
+});
+
+test("a retry pays only the characters not paid yet, at their original share", () => {
+  const shares = [share("a", 334), share("b", 333), share("c", 333)];
+  assert.deepEqual(stillOwed(pending({ actorIds: ["a", "b", "c"] }), shares), shares, "nobody paid yet");
+  assert.deepEqual(stillOwed(pending({ actorIds: ["a", "b", "c"], paidActorIds: ["a", "c"] }), shares).map((s) => [s.actor.id, s.amount]), [["b", 333]]);
 });
 
 // ── Gig status changes ──────────────────────────────────────────────────────

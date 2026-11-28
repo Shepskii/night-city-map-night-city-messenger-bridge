@@ -1,7 +1,7 @@
 // The ?v= queries bust the browser cache for these files on each release, like this file's versioned name.
 import { messagePool, resolvePersonality } from "./messages.js?v=0.2.2";
 import {
-  isPerCharacterReward, mailSubject, pushTargets, parseReward, riskLevel, splitReward,
+  isPerCharacterReward, mailSubject, pushTargets, parseReward, riskLevel, splitReward, stillOwed, settlePayment,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
 } from "./logic.js?v=0.2.2";
 
@@ -632,9 +632,10 @@ async function sendCompletion(gig) {
   });
 }
 
+// Warns once: a payment that is retried tells the GM through its whisper instead.
 function completionFixer(entry) {
   const fixer = game.nightcity?.masterContactService?.getContact?.(entry.fixerId) ?? fixerForFollowup(entry.gig);
-  if (!fixer) ui.notifications.warn(`${MODULE_ID} | No Messenger contact is tagged ${FIXER_TAG}; completion email was not sent.`);
+  if (!fixer && !entry.gmTold) ui.notifications.warn(`${MODULE_ID} | No Messenger contact is tagged ${FIXER_TAG}; completion email was not sent.`);
   return fixer;
 }
 
@@ -650,36 +651,68 @@ async function sendCompletionNotice(entry, actors, fixer) {
   await sendToCrew(actors, { fixer, subject: `Contract completed: ${gig.title || "Untitled gig"}`, body });
 }
 
-async function sendCompletionPayment(entry, actors, fixer) {
+// Pay each character still owed, recording each payment as it goes through so a retry, or a reload
+// mid-payment, never pays anyone twice. Returns who was paid and the shares that failed.
+async function sendCompletionPayment(gigId, entry, actors, fixer) {
   const { gig } = entry;
   const total = parseReward(gig.reward);
   const perCharacter = total !== null && isPerCharacterReward(String(gig.reward));
   const shares = total === null ? actors.map((actor) => ({ actor, amount: 0 }))
     : splitReward(total, actors, perCharacter);
+  const owed = stillOwed(entry, shares);
+  const failure = (share, error) => ({ actorId: share.actor.id, name: share.actor.name, amount: share.amount, error });
+  if (!fixer) return { paid: [], failed: owed.map((share) => failure(share, "No fixer contact")) };
+
   const paymentNote = total === null
     ? "The agreed compensation will be delivered separately."
     : perCharacter
       ? `Your payment is ${shares[0]?.amount.toLocaleString()} eb, as listed for this team gig.`
       : `The ${total.toLocaleString()} eb reward has been disbursed to the crew.`;
-  const details = `<p><strong>Gig:</strong> ${html(gig.title || "Untitled gig")}</p>\n`
-    + `<p><strong>Fixer:</strong> ${html(fixer.name)}</p>\n`
+  const details = `<p><strong>Gig:</strong> ${html(gig.title || "Untitled gig")}</p>
+`
+    + `<p><strong>Fixer:</strong> ${html(fixer.name)}</p>
+`
     + `<p><strong>Client:</strong> ${html(gig.client)}</p>`;
 
-  await sendToEach(actors, (actor, index) => {
-    const { amount } = shares[index];
-    return {
-      fixer,
-      actor,
-      subject: `Payment settled: ${gig.title || "Untitled gig"}`,
-      body: `<p>${say("paymentOpenings", fixer)} ${paymentNote}</p>${details}`
-        + (amount ? `<p><strong>Your attached payment:</strong> ${amount.toLocaleString()} eb</p>` : "")
-        + `<p>${say("positiveSignoffs", fixer)}<br><strong>${html(fixer.name)}</strong></p>`,
-      eddies: amount,
-    };
+  const paid = [];
+  const failed = [];
+  for (const share of owed) {
+    const { actor, amount } = share;
+    try {
+      await sendEmail({
+        fixer,
+        actor,
+        subject: `Payment settled: ${gig.title || "Untitled gig"}`,
+        body: `<p>${say("paymentOpenings", fixer)} ${paymentNote}</p>${details}`
+          + (amount ? `<p><strong>Your attached payment:</strong> ${amount.toLocaleString()} eb</p>` : "")
+          + `<p>${say("positiveSignoffs", fixer)}<br><strong>${html(fixer.name)}</strong></p>`,
+        eddies: amount,
+      });
+    } catch (error) {
+      console.error(`${MODULE_ID} | Could not pay ${actor.name} for gig "${gig.title}".`, error);
+      failed.push(failure(share, error?.message ?? String(error)));
+      continue;
+    }
+    paid.push(actor.id);
+    await savePendingCompletion(gigId, { ...entry, paidActorIds: [...(entry.paidActorIds ?? []), ...paid] });
+  }
+  return { paid, failed };
+}
+
+// Whisper the GMs which characters a gig payment did not reach, so they can pay by hand.
+async function tellGMUnpaid(gig, failed) {
+  const lines = failed.map(({ name, amount }) =>
+    `<li>${html(name)}: ${amount ? `${amount.toLocaleString()} eb` : html(gig.reward)}</li>`);
+  await ChatMessage.create({
+    speaker: { alias: "Night City Messenger Bridge" },
+    whisper: game.users.filter((user) => user.isGM).map((user) => user.id),
+    content: `<p><strong>Gig payment failed:</strong> ${html(gig.title || "Untitled gig")}</p><ul>${lines.join("")}</ul>`
+      + "<p>The bridge will try again at the next check. If it keeps failing, pay by hand.</p>",
   });
 }
 
-// Send whichever completion emails have come due. Each stage is recorded before sending so it can never repeat.
+// Send whichever completion emails have come due. The notice is recorded before sending so it can
+// never repeat; a payment stays pending until everyone is paid, and is retried at each check.
 async function processDueCompletions() {
   if (processingCompletions || !liveEventsReady || !activeGM()) return;
   processingCompletions = true;
@@ -691,14 +724,33 @@ async function processDueCompletions() {
           : null;
       if (!stage) continue;
 
-      await savePendingCompletion(gigId, stage === "notice" ? { ...entry, noticeSent: true } : null);
       const fixer = completionFixer(entry);
       const actors = entry.actorIds.map((id) => game.actors.get(id)).filter(Boolean);
-      if (!fixer || !actors.length) continue;
-      try {
-        await (stage === "notice" ? sendCompletionNotice : sendCompletionPayment)(entry, actors, fixer);
-      } catch (error) {
-        console.error(`${MODULE_ID} | Could not send gig ${stage} email.`, error);
+      if (stage === "notice") {
+        await savePendingCompletion(gigId, { ...entry, noticeSent: true });
+        if (!fixer || !actors.length) continue;
+        try {
+          await sendCompletionNotice(entry, actors, fixer);
+        } catch (error) {
+          console.error(`${MODULE_ID} | Could not send gig notice email.`, error);
+        }
+        continue;
+      }
+
+      // No character left to pay (all deleted): nothing can be paid, so the completion ends.
+      if (!actors.length) {
+        await savePendingCompletion(gigId, null);
+        continue;
+      }
+      const result = await sendCompletionPayment(gigId, entry, actors, fixer);
+      const settled = settlePayment(pendingCompletions()[gigId] ?? entry, result);
+      await savePendingCompletion(gigId, settled.entry);
+      if (settled.tellGM) {
+        try {
+          await tellGMUnpaid(entry.gig, result.failed);
+        } catch (error) {
+          console.error(`${MODULE_ID} | Could not tell the GM about a failed gig payment.`, error);
+        }
       }
     }
   } finally {
