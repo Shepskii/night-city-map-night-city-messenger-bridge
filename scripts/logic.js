@@ -4,6 +4,17 @@
 
 const playerVisible = (gig) => ["offer", "active"].includes(gig?.status);
 
+// Text made safe to put in a mail or chat message; a dash when there is none.
+export function html(value) {
+  return String(value ?? "—").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[char]);
+}
+
 // ── Rewards ──────────────────────────────────────────────────────────────────
 
 // "eb × crew" (what Night City Map writes for generated gigs), "per player", "each" and the like.
@@ -42,24 +53,82 @@ export function splitReward(amount, actors, perCharacter) {
 
 // ── Completion payments ──────────────────────────────────────────────────────
 
-// The shares still to pay for a pending completion: those whose character has not been paid yet.
-export function stillOwed(entry, shares) {
-  const paid = new Set(entry?.paidActorIds ?? []);
-  return shares.filter((share) => !paid.has(share.actor.id));
+// What each character is owed (actor id -> eddies), fixed when the gig completes; 0 each when the
+// reward names no eddies.
+export function completionShares(reward, actorIds) {
+  const total = parseReward(reward);
+  const shares = total === null ? actorIds.map((actor) => ({ actor, amount: 0 }))
+    : splitReward(total, actorIds, isPerCharacterReward(reward));
+  return Object.fromEntries(shares.map(({ actor, amount }) => [actor, amount]));
+}
+
+/**
+ * The shares still to pay for a pending completion: each character still there and not paid yet,
+ * at the share fixed at completion. A completion saved before shares were stored gets the same
+ * shares worked out from the characters it was saved with.
+ * @param {object} entry - the pending completion
+ * @param {{id: string}[]} actors - its characters that still exist
+ * @returns {{actor: object, amount: number}[]}
+ */
+export function sharesOwed(entry, actors) {
+  const shares = entry.shares ?? completionShares(entry.gig?.reward, entry.actorIds ?? []);
+  const paid = new Set(entry.paidActorIds ?? []);
+  return actors.filter((actor) => !paid.has(actor.id)).map((actor) => ({ actor, amount: shares[actor.id] ?? 0 }));
 }
 
 /**
  * What a payment attempt means for its pending completion. Paid when no one is left unpaid: the
- * completion is cleared. Otherwise it stays pending with who was paid, to be retried at the next
- * due check, and the GM is told once.
+ * completion is cleared. Otherwise it stays pending with who was paid, to be retried later, and the
+ * GM is told until a whisper has gone out (the caller marks `gmTold` once it has).
  * @param {object} entry - the pending completion; not changed
  * @param {{paid: string[], failed: object[]}} result - actor ids paid this attempt, and the shares that failed
- * @returns {{entry: object|null, tellGM: boolean}} the completion to keep (null to clear it), and whether to tell the GM
+ * @returns {{entry: object|null, changed: boolean, tellGM: boolean}} the completion to keep (null to
+ *   clear it), whether it differs from `entry` (so needs saving), and whether to tell the GM
  */
 export function settlePayment(entry, { paid = [], failed = [] }) {
-  if (!failed.length) return { entry: null, tellGM: false };
-  const paidActorIds = [...new Set([...(entry.paidActorIds ?? []), ...paid])];
-  return { entry: { ...entry, paidActorIds, gmTold: true }, tellGM: !entry.gmTold };
+  if (!failed.length) return { entry: null, changed: true, tellGM: false };
+  const before = entry.paidActorIds ?? [];
+  const paidActorIds = [...new Set([...before, ...paid])];
+  const changed = paidActorIds.length !== before.length;
+  return { entry: changed ? { ...entry, paidActorIds } : entry, changed, tellGM: !entry.gmTold };
+}
+
+/**
+ * The GM's whisper about a gig payment that did not reach some characters, so they can pay by hand.
+ * @param {object} gig
+ * @param {{name: string, player: string|null, amount: number}[]} failed - each unpaid character, and its player if known
+ * @returns {string} the message's HTML
+ */
+export function unpaidWhisper(gig, failed) {
+  const lines = failed.map(({ name, player, amount }) =>
+    `<li>${player ? `${html(player)} (${html(name)})` : html(name)}: ${amount ? `${amount.toLocaleString()} eb` : html(gig.reward)}</li>`);
+  return `<p><strong>Gig payment failed:</strong> ${html(gig.title || "Untitled gig")}</p><ul>${lines.join("")}</ul>`
+    + "<p>The bridge will try again in a minute. If it keeps failing, pay by hand.</p>";
+}
+
+// How long a failed payment waits before it is tried again.
+export const PAYMENT_RETRY_MS = 60_000;
+
+/**
+ * Failed payments' retry times and which failures have been logged, per gig. Kept in memory only:
+ * after a reload a payment may be retried, and its failure logged, at once.
+ */
+export function paymentRetries(retryMs = PAYMENT_RETRY_MS) {
+  const waits = new Map(); // gig id -> { until, logged: Set of actor ids }
+  return {
+    // Whether the gig's payment may be tried at `now`.
+    due: (gigId, now) => now >= (waits.get(gigId)?.until ?? 0),
+    // The payment failed at `now`: it waits before its next try. Returns the failures not logged yet.
+    failed(gigId, now, failures) {
+      const logged = waits.get(gigId)?.logged ?? new Set();
+      waits.set(gigId, { until: now + retryMs, logged });
+      const fresh = failures.filter((failure) => !logged.has(failure.actorId));
+      for (const failure of fresh) logged.add(failure.actorId);
+      return fresh;
+    },
+    // Paid, or ended: nothing is remembered for it.
+    settled: (gigId) => { waits.delete(gigId); },
+  };
 }
 
 // ── Gigs ─────────────────────────────────────────────────────────────────────
@@ -144,29 +213,23 @@ export function marketEligibilitySignature(markets) {
  * @param {{id: string, rep: number}[]} players
  * @param {object} autoAccess - marketId -> userId -> true, for access the bridge granted; not changed
  * @param {object} overrides - marketId -> userId -> granted, for the GM's own decisions
- * @returns {{markets: object[], autoAccess: object, changes: object[], mapChanged: boolean, autoAccessChanged: boolean}}
+ * @returns {{autoAccess: object, changes: object[], mapChanged: boolean, autoAccessChanged: boolean}} the access
+ *   changes to make (applied to the map with `mergeMarketAccess`) and the bridge's own record of them
  */
 export function planMarketAccess({ markets, players, autoAccess, overrides }) {
   const auto = structuredClone(autoAccess ?? {});
   const changes = [];
-  let mapChanged = false;
   let autoAccessChanged = false;
 
-  const nextMarkets = (markets ?? []).map((market) => {
-    if (!market?.id) return market;
+  for (const market of markets ?? []) {
+    if (!market?.id) continue;
     const access = new Set(market.access ?? []);
     const requiredRep = Number(market.rep ?? 0);
     const threshold = Number.isFinite(requiredRep) ? requiredRep : 0;
     const marketOverrides = overrides?.[market.id] ?? {};
-    let marketChanged = false;
     auto[market.id] ??= {};
 
-    const set = (userId, granted) => {
-      if (granted) access.add(userId);
-      else access.delete(userId);
-      changes.push({ marketId: market.id, userId, granted, automatic: true });
-      marketChanged = true;
-    };
+    const set = (userId, granted) => changes.push({ marketId: market.id, userId, granted, automatic: true });
 
     for (const player of players) {
       const isAccessible = access.has(player.id);
@@ -198,12 +261,9 @@ export function planMarketAccess({ markets, players, autoAccess, overrides }) {
     }
 
     if (!Object.keys(auto[market.id]).length) delete auto[market.id];
-    if (!marketChanged) return market;
-    mapChanged = true;
-    return { ...market, access: [...access] };
-  });
+  }
 
-  return { markets: nextMarkets, autoAccess: auto, changes, mapChanged, autoAccessChanged };
+  return { autoAccess: auto, changes, mapChanged: changes.length > 0, autoAccessChanged };
 }
 
 /**
@@ -231,6 +291,24 @@ export function mergeMarketAccess(state, changes) {
     return { ...market, access: [...access] };
   });
   return changed ? { state: { ...current, markets }, changed } : { state: current, changed };
+}
+
+// The key, on globalThis, of the chain both bridges put their writes of Night City Map's state on.
+export const MAP_STATE_WRITES = "nightCityMapStateWrites";
+
+/**
+ * Run `write` once every earlier write of Night City Map's state on this client has finished, failed
+ * or not. On v12 a world setting's value only changes here when the server replies, so a write that
+ * started sooner could still read the state as it was before the last save; one at a time, each
+ * write reads the state the last one left. The NCI bridge chains its writes on the same key.
+ * @param {() => any} write - reads the map's state, merges and saves
+ * @param {object} [holder] - where the chain is kept (globalThis; a plain object in tests)
+ * @returns {Promise} what `write` returns, or its failure; the chain itself carries on
+ */
+export function writeMapStateInTurn(write, holder = globalThis) {
+  const run = Promise.resolve(holder[MAP_STATE_WRITES]).catch(() => {}).then(write);
+  holder[MAP_STATE_WRITES] = run.catch(() => {});
+  return run;
 }
 
 // Messenger refuses a subject over 200 characters, which a long gig title can reach.

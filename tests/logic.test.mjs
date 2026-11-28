@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   mailSubject, pushTargets, keepWaitingForMap, MAP_WAIT_LIMIT_MS,
-  isPerCharacterReward, parseReward, riskLevel, splitReward, stillOwed, settlePayment,
+  isPerCharacterReward, parseReward, riskLevel, splitReward, completionShares, sharesOwed, settlePayment, paymentRetries, unpaidWhisper,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
-  mergeMarketAccess,
+  mergeMarketAccess, writeMapStateInTurn, MAP_STATE_WRITES,
 } from "../scripts/logic.js";
 
 const gig = (id, status, extra = {}) => ({ id, status, title: `Gig ${id}`, ...extra });
@@ -50,26 +50,36 @@ const pending = (extra = {}) => ({ gig: gig("g", "done"), fixerId: "f", actorIds
 const share = (actor, amount) => ({ actor: { id: actor, name: actor.toUpperCase() }, amount });
 
 test("a payment that goes through to everyone clears the completion, with no message", () => {
-  assert.deepEqual(settlePayment(pending(), { paid: ["a", "b"], failed: [] }), { entry: null, tellGM: false });
+  assert.deepEqual(settlePayment(pending(), { paid: ["a", "b"], failed: [] }), { entry: null, changed: true, tellGM: false });
 });
 
-test("a first failure keeps the completion pending, records who was paid, and tells the GM", () => {
+test("a first failure keeps the completion pending with who was paid, and asks to tell the GM", () => {
   const failed = [{ actorId: "b", name: "B", amount: 500 }];
   const out = settlePayment(pending(), { paid: ["a"], failed });
-  assert.equal(out.tellGM, true);
-  assert.deepEqual(out.entry, { ...pending(), paidActorIds: ["a"], gmTold: true });
+  assert.deepEqual(out, { entry: { ...pending(), paidActorIds: ["a"] }, changed: true, tellGM: true },
+    "the GM is only marked as told once the whisper is sent");
 });
 
-test("a repeated failure stays pending without telling the GM again", () => {
+test("a repeated failure changes nothing and does not tell the GM again", () => {
   const entry = pending({ paidActorIds: ["a"], gmTold: true });
   const out = settlePayment(entry, { paid: [], failed: [{ actorId: "b", name: "B", amount: 500 }] });
-  assert.equal(out.tellGM, false);
-  assert.deepEqual(out.entry, entry);
+  assert.deepEqual(out, { entry, changed: false, tellGM: false });
+});
+
+test("a payment already recorded as it went through is not a change", () => {
+  const entry = pending({ paidActorIds: ["a"], gmTold: true });
+  assert.equal(settlePayment(entry, { paid: ["a"], failed: [{ actorId: "b", name: "B", amount: 500 }] }).changed, false);
+});
+
+test("a failure whose whisper was never sent asks to tell the GM again", () => {
+  const entry = pending({ paidActorIds: ["a"] });
+  const out = settlePayment(entry, { paid: [], failed: [{ actorId: "b", name: "B", amount: 500 }] });
+  assert.deepEqual([out.changed, out.tellGM], [false, true]);
 });
 
 test("success after a failure clears the completion, with no further message", () => {
   const entry = pending({ paidActorIds: ["a"], gmTold: true });
-  assert.deepEqual(settlePayment(entry, { paid: ["b"], failed: [] }), { entry: null, tellGM: false });
+  assert.deepEqual(settlePayment(entry, { paid: ["b"], failed: [] }), { entry: null, changed: true, tellGM: false });
 });
 
 test("the input completion is not changed", () => {
@@ -78,10 +88,63 @@ test("the input completion is not changed", () => {
   assert.deepEqual(entry, pending());
 });
 
-test("a retry pays only the characters not paid yet, at their original share", () => {
-  const shares = [share("a", 334), share("b", 333), share("c", 333)];
-  assert.deepEqual(stillOwed(pending({ actorIds: ["a", "b", "c"] }), shares), shares, "nobody paid yet");
-  assert.deepEqual(stillOwed(pending({ actorIds: ["a", "b", "c"], paidActorIds: ["a", "c"] }), shares).map((s) => [s.actor.id, s.amount]), [["b", 333]]);
+const actor = (id) => ({ id, name: id.toUpperCase() });
+const owedSummary = (shares) => shares.map((s) => [s.actor.id, s.amount]);
+
+test("each character's share is fixed when the gig completes", () => {
+  assert.deepEqual(completionShares("1,000 eb", ["a", "b", "c"]), { a: 334, b: 333, c: 333 });
+  assert.deepEqual(completionShares("500 eb × crew", ["a", "b"]), { a: 500, b: 500 });
+  assert.deepEqual(completionShares("A favour", ["a", "b"]), { a: 0, b: 0 }, "no eddies to pay");
+});
+
+test("a retry pays only the characters not paid yet, at the share fixed at completion", () => {
+  const entry = pending({ gig: gig("g", "done", { reward: "1000 eb" }), actorIds: ["a", "b", "c"], shares: { a: 334, b: 333, c: 333 } });
+  assert.deepEqual(owedSummary(sharesOwed(entry, ["a", "b", "c"].map(actor))), [["a", 334], ["b", 333], ["c", 333]], "nobody paid yet");
+  // A was paid, then C's character was deleted: B still gets their own share, not half the reward.
+  assert.deepEqual(owedSummary(sharesOwed({ ...entry, paidActorIds: ["a"] }, ["a", "b"].map(actor))), [["b", 333]]);
+});
+
+test("a completion saved before shares were stored is paid the shares it had at completion", () => {
+  const entry = pending({ gig: gig("g", "done", { reward: "1000 eb" }), actorIds: ["a", "b", "c"], paidActorIds: ["a"] });
+  assert.deepEqual(owedSummary(sharesOwed(entry, ["a", "b"].map(actor))), [["b", 333]]);
+});
+
+test("a failed payment is tried again at most once a minute", () => {
+  const retries = paymentRetries();
+  const failed = [{ actorId: "b", name: "B", amount: 500 }];
+  assert.equal(retries.due("g", 0), true, "a first try is due at once");
+  retries.failed("g", 1_000, failed);
+  assert.equal(retries.due("g", 1_000 + 59_999), false);
+  assert.equal(retries.due("g", 1_000 + 60_000), true);
+  assert.equal(retries.due("other", 1_000), true, "other gigs are not held back");
+});
+
+test("a payment failure is logged once, not on every retry", () => {
+  const retries = paymentRetries();
+  const b = { actorId: "b", name: "B", amount: 500 };
+  const c = { actorId: "c", name: "C", amount: 500 };
+  assert.deepEqual(retries.failed("g", 0, [b]), [b]);
+  assert.deepEqual(retries.failed("g", 60_000, [b]), []);
+  assert.deepEqual(retries.failed("g", 120_000, [b, c]), [c], "a new failure is still logged");
+});
+
+test("a settled payment is forgotten", () => {
+  const retries = paymentRetries();
+  const b = { actorId: "b", name: "B", amount: 500 };
+  retries.failed("g", 0, [b]);
+  retries.settled("g");
+  assert.equal(retries.due("g", 1), true);
+  assert.deepEqual(retries.failed("g", 1, [b]), [b]);
+});
+
+test("the GM's whisper names the gig, and each unpaid player with their character and amount", () => {
+  const content = unpaidWhisper(gig("g", "done", { title: "Heist <one>", reward: "A favour" }), [
+    { actorId: "b", name: "Blue", player: "Sam", amount: 1500 },
+    { actorId: "c", name: "Cyan", player: null, amount: 0 },
+  ]);
+  assert.match(content, /Gig payment failed:<\/strong> Heist &lt;one&gt;/);
+  assert.match(content, /<li>Sam \(Blue\): 1,500 eb<\/li>/);
+  assert.match(content, /<li>Cyan: A favour<\/li>/, "no player found, and no eddies: the reward as written");
 });
 
 // ── Gig status changes ──────────────────────────────────────────────────────
@@ -153,21 +216,23 @@ test("Reputation lets a player in, and shuts them out again only if it let them 
   const players = [{ id: "rich", rep: 4 }, { id: "poor", rep: 1 }, { id: "gmGranted", rep: 0 }];
   const first = planMarketAccess({ markets, players, autoAccess: {}, overrides: {} });
   assert.deepEqual(first.changes, [{ marketId: "m", userId: "rich", granted: true, automatic: true }]);
-  assert.deepEqual(first.markets[0].access.sort(), ["gmGranted", "rich"]);
+  const afterFirst = mergeMarketAccess({ markets }, first.changes).state.markets;
+  assert.deepEqual(afterFirst[0].access.sort(), ["gmGranted", "rich"]);
   assert.deepEqual(first.autoAccess, { m: { rich: true } });
   assert.deepEqual(markets[0].access, ["gmGranted"], "the input is not changed");
 
   const dropped = planMarketAccess({
-    markets: first.markets, players: [{ id: "rich", rep: 2 }, { id: "gmGranted", rep: 0 }], autoAccess: first.autoAccess, overrides: {},
+    markets: afterFirst, players: [{ id: "rich", rep: 2 }, { id: "gmGranted", rep: 0 }], autoAccess: first.autoAccess, overrides: {},
   });
   assert.deepEqual(dropped.changes, [{ marketId: "m", userId: "rich", granted: false, automatic: true }]);
-  assert.deepEqual(dropped.markets[0].access, ["gmGranted"], "access the GM gave is never taken away");
+  assert.deepEqual(mergeMarketAccess({ markets: afterFirst }, dropped.changes).state.markets[0].access, ["gmGranted"], "access the GM gave is never taken away");
   assert.deepEqual(dropped.autoAccess, {});
 });
 
 test("the GM's own decision beats Reputation either way", () => {
+  const markets = [{ id: "m", rep: 3, access: ["banned"] }];
   const out = planMarketAccess({
-    markets: [{ id: "m", rep: 3, access: ["banned"] }],
+    markets,
     players: [{ id: "banned", rep: 9 }, { id: "invited", rep: 0 }],
     autoAccess: { m: { banned: true } },
     overrides: { m: { banned: false, invited: true } },
@@ -176,7 +241,7 @@ test("the GM's own decision beats Reputation either way", () => {
   assert.deepEqual(out.autoAccess, {}, "an overridden player is no longer counted as the bridge's");
   assert.equal(out.mapChanged, true);
 
-  const quiet = planMarketAccess({ markets: out.markets, players: [{ id: "invited", rep: 0 }], autoAccess: {}, overrides: { m: { invited: true } } });
+  const quiet = planMarketAccess({ markets: mergeMarketAccess({ markets }, out.changes).state.markets, players: [{ id: "invited", rep: 0 }], autoAccess: {}, overrides: { m: { invited: true } } });
   assert.deepEqual([quiet.changes, quiet.mapChanged, quiet.autoAccessChanged], [[], false, false], "nothing to do once settled");
 });
 
@@ -215,6 +280,49 @@ test("market access already as planned leaves the map state alone", () => {
   const out = mergeMarketAccess(latest, [{ marketId: "m", userId: "u1", granted: true }, { marketId: "m", userId: "u2", granted: false }]);
   assert.deepEqual([out.changed, out.state], [false, latest]);
   assert.deepEqual(mergeMarketAccess(undefined, []), { state: {}, changed: false }, "no state yet");
+});
+
+// ── Writing the map's state in turn ─────────────────────────────────────────
+
+const deferred = () => {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+};
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a map write waits for the one before it to finish", async () => {
+  const holder = {};
+  const first = deferred();
+  const order = [];
+  const one = writeMapStateInTurn(() => { order.push("first starts"); return first.promise; }, holder);
+  const two = writeMapStateInTurn(() => { order.push("second starts"); }, holder);
+  await tick();
+  assert.deepEqual(order, ["first starts"]);
+  first.resolve();
+  await Promise.all([one, two]);
+  assert.deepEqual(order, ["first starts", "second starts"]);
+});
+
+test("a failed map write fails for its caller, and the next write still runs", async () => {
+  const holder = {};
+  const failing = writeMapStateInTurn(() => { throw new Error("refused"); }, holder);
+  const next = writeMapStateInTurn(() => "saved", holder);
+  await assert.rejects(failing, /refused/);
+  assert.equal(await next, "saved");
+});
+
+test("map writes wait for the other bridge's, which share the same chain", async () => {
+  const other = deferred();
+  const holder = { [MAP_STATE_WRITES]: other.promise };
+  assert.equal(MAP_STATE_WRITES, "nightCityMapStateWrites", "the key the NCI bridge uses too");
+  let started = false;
+  const mine = writeMapStateInTurn(() => { started = true; }, holder);
+  await tick();
+  assert.equal(started, false);
+  other.reject(new Error("the other bridge's save failed"));
+  await mine;
+  assert.equal(started, true);
 });
 
 test("a subject is kept within Messenger's limit", () => {

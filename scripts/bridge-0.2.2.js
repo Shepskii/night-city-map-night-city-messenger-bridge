@@ -1,9 +1,10 @@
 // The ?v= queries bust the browser cache for these files on each release, like this file's versioned name.
 import { messagePool, resolvePersonality } from "./messages.js?v=0.2.2";
 import {
-  isPerCharacterReward, mailSubject, pushTargets, parseReward, riskLevel, splitReward, stillOwed, settlePayment, keepWaitingForMap,
+  html, isPerCharacterReward, mailSubject, pushTargets, parseReward, riskLevel, keepWaitingForMap,
+  completionShares, sharesOwed, settlePayment, paymentRetries, unpaidWhisper,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
-  mergeMarketAccess,
+  mergeMarketAccess, writeMapStateInTurn,
 } from "./logic.js?v=0.2.2";
 
 const MODULE_ID = "night-city-map-night-city-messenger-bridge";
@@ -165,15 +166,6 @@ function fixerForFollowup(gig) {
 }
 
 // Resolve map locations and build reusable gig details.
-function html(value) {
-  return String(value ?? "—").replace(/[&<>"']/g, (char) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;",
-  })[char]);
-}
 
 // Pins, shops and markets the GM created in the map's saved state.
 function customLocation(id) {
@@ -434,11 +426,14 @@ function playerReputation(user) {
 }
 
 // Save market access changes into the map's own state setting, as the map has no API for market
-// access. The state is read just before saving, with nothing awaited in between, and only the
-// changed markets' access is touched, so other changes to the map (the NCI bridge's) are kept.
-async function saveMarketAccess(changes) {
-  const { state, changed } = mergeMarketAccess(game.settings.get(MAP_ID, "state"), changes);
-  if (changed) await game.settings.set(MAP_ID, "state", state);
+// access. The write waits its turn behind any other write of the map's state on this client (the
+// NCI bridge's too), then reads the state, with nothing awaited before saving, and touches only the
+// changed markets' access, so other changes to the map are kept.
+function saveMarketAccess(changes) {
+  return writeMapStateInTurn(async () => {
+    const { state, changed } = mergeMarketAccess(game.settings.get(MAP_ID, "state"), changes);
+    if (changed) await game.settings.set(MAP_ID, "state", state);
+  });
 }
 
 // Reconcile Reputation-based access while honoring explicit GM overrides (see planMarketAccess).
@@ -615,7 +610,7 @@ async function savePendingCompletion(gigId, entry) {
   await game.settings.set(MODULE_ID, "pendingCompletions", data);
 }
 
-// Fix the fixer, recipients and both delivery times now; the due-checker sends the emails later.
+// Fix the fixer, recipients, their shares and both delivery times now; the due-checker sends the emails later.
 async function sendCompletion(gig) {
   if (pendingCompletions()[gig.id]) return;
 
@@ -629,10 +624,12 @@ async function sendCompletion(gig) {
   if (!fixer) return;
 
   const noticeAt = Date.now() + randomBetween(COMPLETION_NOTICE_DELAY_MS);
+  const actorIds = recipients.map((actor) => actor.id);
   await savePendingCompletion(gig.id, {
     gig: foundry.utils.deepClone(gig),
     fixerId: fixer.id,
-    actorIds: recipients.map((actor) => actor.id),
+    actorIds,
+    shares: completionShares(gig.reward, actorIds),
     noticeAt,
     payAt: noticeAt + randomBetween(PAYMENT_DELAY_MS),
     noticeSent: false,
@@ -658,27 +655,34 @@ async function sendCompletionNotice(entry, actors, fixer) {
   await sendToCrew(actors, { fixer, subject: `Contract completed: ${gig.title || "Untitled gig"}`, body });
 }
 
-// Pay each character still owed, recording each payment as it goes through so a retry, or a reload
-// mid-payment, never pays anyone twice. Returns who was paid and the shares that failed.
+// The name of the player whose character this is: the non-GM user it is assigned to, else one who owns it.
+function playerName(actor) {
+  const players = game.users.contents.filter((user) => !user.isGM);
+  const user = players.find((candidate) => candidate.character?.id === actor.id)
+    ?? players.find((candidate) => actor.testUserPermission?.(candidate, "OWNER"));
+  return user?.name ?? null;
+}
+
+// Pay each character still owed their share fixed at completion, recording each payment as it goes
+// through so a retry, or a reload mid-payment, never pays anyone twice. Returns who was paid and the
+// shares that failed.
 async function sendCompletionPayment(gigId, entry, actors, fixer) {
   const { gig } = entry;
   const total = parseReward(gig.reward);
   const perCharacter = total !== null && isPerCharacterReward(String(gig.reward));
-  const shares = total === null ? actors.map((actor) => ({ actor, amount: 0 }))
-    : splitReward(total, actors, perCharacter);
-  const owed = stillOwed(entry, shares);
-  const failure = (share, error) => ({ actorId: share.actor.id, name: share.actor.name, amount: share.amount, error });
+  const owed = sharesOwed(entry, actors);
+  const failure = (share, error) => ({
+    actorId: share.actor.id, name: share.actor.name, player: playerName(share.actor), amount: share.amount, error,
+  });
   if (!fixer) return { paid: [], failed: owed.map((share) => failure(share, "No fixer contact")) };
 
-  const paymentNote = total === null
+  const paymentNote = (amount) => (total === null
     ? "The agreed compensation will be delivered separately."
     : perCharacter
-      ? `Your payment is ${shares[0]?.amount.toLocaleString()} eb, as listed for this team gig.`
-      : `The ${total.toLocaleString()} eb reward has been disbursed to the crew.`;
-  const details = `<p><strong>Gig:</strong> ${html(gig.title || "Untitled gig")}</p>
-`
-    + `<p><strong>Fixer:</strong> ${html(fixer.name)}</p>
-`
+      ? `Your payment is ${amount.toLocaleString()} eb, as listed for this team gig.`
+      : `The ${total.toLocaleString()} eb reward has been disbursed to the crew.`);
+  const details = `<p><strong>Gig:</strong> ${html(gig.title || "Untitled gig")}</p>\n`
+    + `<p><strong>Fixer:</strong> ${html(fixer.name)}</p>\n`
     + `<p><strong>Client:</strong> ${html(gig.client)}</p>`;
 
   const paid = [];
@@ -690,14 +694,13 @@ async function sendCompletionPayment(gigId, entry, actors, fixer) {
         fixer,
         actor,
         subject: `Payment settled: ${gig.title || "Untitled gig"}`,
-        body: `<p>${say("paymentOpenings", fixer)} ${paymentNote}</p>${details}`
+        body: `<p>${say("paymentOpenings", fixer)} ${paymentNote(amount)}</p>${details}`
           + (amount ? `<p><strong>Your attached payment:</strong> ${amount.toLocaleString()} eb</p>` : "")
           + `<p>${say("positiveSignoffs", fixer)}<br><strong>${html(fixer.name)}</strong></p>`,
         eddies: amount,
       });
     } catch (error) {
-      console.error(`${MODULE_ID} | Could not pay ${actor.name} for gig "${gig.title}".`, error);
-      failed.push(failure(share, error?.message ?? String(error)));
+      failed.push(failure(share, error));
       continue;
     }
     paid.push(actor.id);
@@ -708,18 +711,19 @@ async function sendCompletionPayment(gigId, entry, actors, fixer) {
 
 // Whisper the GMs which characters a gig payment did not reach, so they can pay by hand.
 async function tellGMUnpaid(gig, failed) {
-  const lines = failed.map(({ name, amount }) =>
-    `<li>${html(name)}: ${amount ? `${amount.toLocaleString()} eb` : html(gig.reward)}</li>`);
   await ChatMessage.create({
     speaker: { alias: "Night City Messenger Bridge" },
     whisper: game.users.filter((user) => user.isGM).map((user) => user.id),
-    content: `<p><strong>Gig payment failed:</strong> ${html(gig.title || "Untitled gig")}</p><ul>${lines.join("")}</ul>`
-      + "<p>The bridge will try again at the next check. If it keeps failing, pay by hand.</p>",
+    content: unpaidWhisper(gig, failed),
   });
 }
 
+// Failed payments wait a minute between tries, and each failure is logged once.
+const paymentRetry = paymentRetries();
+
 // Send whichever completion emails have come due. The notice is recorded before sending so it can
-// never repeat; a payment stays pending until everyone is paid, and is retried at each check.
+// never repeat; a payment stays pending until everyone is paid, and is retried once a minute. A
+// pending completion is saved only when it changes.
 async function processDueCompletions() {
   if (processingCompletions || !liveEventsReady || !activeGM()) return;
   processingCompletions = true;
@@ -727,7 +731,7 @@ async function processDueCompletions() {
     for (const [gigId, entry] of Object.entries(pendingCompletions())) {
       const now = Date.now();
       const stage = !entry.noticeSent && now >= entry.noticeAt ? "notice"
-        : entry.noticeSent && now >= entry.payAt ? "payment"
+        : entry.noticeSent && now >= entry.payAt && paymentRetry.due(gigId, now) ? "payment"
           : null;
       if (!stage) continue;
 
@@ -746,19 +750,29 @@ async function processDueCompletions() {
 
       // No character left to pay (all deleted): nothing can be paid, so the completion ends.
       if (!actors.length) {
+        paymentRetry.settled(gigId);
         await savePendingCompletion(gigId, null);
         continue;
       }
       const result = await sendCompletionPayment(gigId, entry, actors, fixer);
       const settled = settlePayment(pendingCompletions()[gigId] ?? entry, result);
-      await savePendingCompletion(gigId, settled.entry);
-      if (settled.tellGM) {
-        try {
-          await tellGMUnpaid(entry.gig, result.failed);
-        } catch (error) {
-          console.error(`${MODULE_ID} | Could not tell the GM about a failed gig payment.`, error);
-        }
+      if (settled.changed) await savePendingCompletion(gigId, settled.entry);
+      if (!settled.entry) {
+        paymentRetry.settled(gigId);
+        continue;
       }
+      for (const { name, error } of paymentRetry.failed(gigId, Date.now(), result.failed)) {
+        console.error(`${MODULE_ID} | Could not pay ${name} for gig "${entry.gig.title}". Trying again in a minute.`, error);
+      }
+      if (!settled.tellGM) continue;
+      // Marked as told only once the whisper exists, so a whisper that fails is tried again with the payment.
+      try {
+        await tellGMUnpaid(entry.gig, result.failed);
+      } catch (error) {
+        console.error(`${MODULE_ID} | Could not tell the GM about a failed gig payment.`, error);
+        continue;
+      }
+      await savePendingCompletion(gigId, { ...settled.entry, gmTold: true });
     }
   } finally {
     processingCompletions = false;
