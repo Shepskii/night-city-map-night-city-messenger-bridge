@@ -3,6 +3,7 @@ import { messagePool, resolvePersonality } from "./messages.js?v=0.2.2";
 import {
   isPerCharacterReward, mailSubject, pushTargets, parseReward, riskLevel, splitReward, stillOwed, settlePayment, keepWaitingForMap,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
+  mergeMarketAccess,
 } from "./logic.js?v=0.2.2";
 
 const MODULE_ID = "night-city-map-night-city-messenger-bridge";
@@ -432,20 +433,26 @@ function playerReputation(user) {
   return Number.isFinite(reputation) ? reputation : 0;
 }
 
+// Save market access changes into the map's own state setting, as the map has no API for market
+// access. The state is read just before saving, with nothing awaited in between, and only the
+// changed markets' access is touched, so other changes to the map (the NCI bridge's) are kept.
+async function saveMarketAccess(changes) {
+  const { state, changed } = mergeMarketAccess(game.settings.get(MAP_ID, "state"), changes);
+  if (changed) await game.settings.set(MAP_ID, "state", state);
+}
+
 // Reconcile Reputation-based access while honoring explicit GM overrides (see planMarketAccess).
-// This writes the map's own state setting, as the map has no API for market access.
 async function reconcileMarketAccess() {
   if (!liveEventsReady || !activeGM()) return;
 
-  const state = foundry.utils.deepClone(game.settings.get(MAP_ID, "state") ?? {});
   const plan = planMarketAccess({
-    markets: state.markets ?? [],
+    markets: marketList(),
     players: game.users.contents.filter((user) => !user.isGM && user.character).map((user) => ({ id: user.id, rep: playerReputation(user) })),
     autoAccess: game.settings.get(MODULE_ID, "marketAutoAccess") ?? {},
     overrides: game.settings.get(MODULE_ID, "marketAccessOverrides") ?? {},
   });
 
-  if (plan.mapChanged) await game.settings.set(MAP_ID, "state", { ...state, markets: plan.markets });
+  if (plan.mapChanged) await saveMarketAccess(plan.changes);
   if (plan.autoAccessChanged) await game.settings.set(MODULE_ID, "marketAutoAccess", plan.autoAccess);
   for (const change of plan.changes) {
     try {

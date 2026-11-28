@@ -206,6 +206,33 @@ export function planMarketAccess({ markets, players, autoAccess, overrides }) {
   return { markets: nextMarkets, autoAccess: auto, changes, mapChanged, autoAccessChanged };
 }
 
+/**
+ * This bridge's market access changes applied to the map's state as just read, so a save never
+ * undoes what the map or another bridge (the NCI bridge's pins, say) changed meanwhile. Only the
+ * access lists of the markets changed are touched; a market no longer on the map is skipped.
+ * @param {object} state - Night City Map's state setting, freshly read; not changed
+ * @param {{marketId: string, userId: string, granted: boolean}[]} changes
+ * @returns {{state: object, changed: boolean}} the state to save, and whether it differs
+ */
+export function mergeMarketAccess(state, changes) {
+  const current = state ?? {};
+  let changed = false;
+  const markets = (current.markets ?? []).map((market) => {
+    const mine = changes.filter((change) => change.marketId === market?.id);
+    if (!mine.length) return market;
+    const access = new Set(market.access ?? []);
+    for (const { userId, granted } of mine) {
+      if (granted) access.add(userId);
+      else access.delete(userId);
+    }
+    const before = market.access ?? [];
+    if (access.size === before.length && before.every((userId) => access.has(userId))) return market;
+    changed = true;
+    return { ...market, access: [...access] };
+  });
+  return changed ? { state: { ...current, markets }, changed } : { state: current, changed };
+}
+
 // Messenger refuses a subject over 200 characters, which a long gig title can reach.
 export const mailSubject = (subject) => String(subject ?? "").slice(0, 190);
 

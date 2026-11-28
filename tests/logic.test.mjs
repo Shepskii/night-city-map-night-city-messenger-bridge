@@ -4,6 +4,7 @@ import {
   mailSubject, pushTargets, keepWaitingForMap, MAP_WAIT_LIMIT_MS,
   isPerCharacterReward, parseReward, riskLevel, splitReward, stillOwed, settlePayment,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
+  mergeMarketAccess,
 } from "../scripts/logic.js";
 
 const gig = (id, status, extra = {}) => ({ id, status, title: `Gig ${id}`, ...extra });
@@ -177,6 +178,43 @@ test("the GM's own decision beats Reputation either way", () => {
 
   const quiet = planMarketAccess({ markets: out.markets, players: [{ id: "invited", rep: 0 }], autoAccess: {}, overrides: { m: { invited: true } } });
   assert.deepEqual([quiet.changes, quiet.mapChanged, quiet.autoAccessChanged], [[], false, false], "nothing to do once settled");
+});
+
+test("market access is merged into the latest map state, keeping everything else in it", () => {
+  // As read just before saving: the NCI bridge's pins and categories, the map's own gigs and settings,
+  // and a market whose name the GM edited since the bridge planned its change.
+  const latest = {
+    quests: [gig("q", "active")],
+    pins: [{ id: "nci-pin", cat: "nci" }],
+    cats: [{ id: "nci", name: "Investments" }],
+    poi: { afterlife: { name: "The Afterlife" } },
+    markets: [
+      { id: "m", name: "Renamed market", rep: 3, access: ["gm-granted"] },
+      { id: "other", name: "Other", rep: 0, access: ["u1"] },
+    ],
+  };
+  const before = structuredClone(latest);
+  const out = mergeMarketAccess(latest, [
+    { marketId: "m", userId: "rich", granted: true },
+    { marketId: "other", userId: "u1", granted: false },
+    { marketId: "deleted", userId: "u1", granted: true },
+  ]);
+  assert.equal(out.changed, true);
+  assert.deepEqual(out.state, {
+    ...before,
+    markets: [
+      { id: "m", name: "Renamed market", rep: 3, access: ["gm-granted", "rich"] },
+      { id: "other", name: "Other", rep: 0, access: [] },
+    ],
+  });
+  assert.deepEqual(latest, before, "the state read is not changed");
+});
+
+test("market access already as planned leaves the map state alone", () => {
+  const latest = { pins: [], markets: [{ id: "m", access: ["u1"] }] };
+  const out = mergeMarketAccess(latest, [{ marketId: "m", userId: "u1", granted: true }, { marketId: "m", userId: "u2", granted: false }]);
+  assert.deepEqual([out.changed, out.state], [false, latest]);
+  assert.deepEqual(mergeMarketAccess(undefined, []), { state: {}, changed: false }, "no state yet");
 });
 
 test("a subject is kept within Messenger's limit", () => {
