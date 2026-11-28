@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  mailSubject, pushTargets,
+  mailSubject, pushTargets, keepWaitingForMap, MAP_WAIT_LIMIT_MS,
   isPerCharacterReward, parseReward, riskLevel, splitReward, stillOwed, settlePayment,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
 } from "../scripts/logic.js";
@@ -188,4 +188,12 @@ test("a subject is kept within Messenger's limit", () => {
 test("a fixer goes to each character a mail reaches, once", () => {
   assert.deepEqual(pushTargets([{ actorId: "a" }, { actorId: "b", contactId: "x" }, { actorId: "a" }, { actorId: null, contactId: "c" }, null]), ["a", "b"]);
   assert.deepEqual(pushTargets(undefined), []);
+});
+
+test("the wait for Night City Map's API stops after about a minute", () => {
+  assert.equal(MAP_WAIT_LIMIT_MS, 60_000);
+  assert.equal(keepWaitingForMap(1_000, 1_000), true, "just started");
+  assert.equal(keepWaitingForMap(1_000, 60_999), true, "still within the limit");
+  assert.equal(keepWaitingForMap(1_000, 61_000), false, "the limit is reached");
+  assert.equal(keepWaitingForMap(0, 5_000, 3_000), false, "a shorter limit");
 });

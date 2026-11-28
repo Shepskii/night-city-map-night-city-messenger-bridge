@@ -211,3 +211,11 @@ export const mailSubject = (subject) => String(subject ?? "").slice(0, 190);
 
 // The characters a mail reaches, once each: a group's members who are contacts with no character have no list to add to.
 export const pushTargets = (recipients) => [...new Set((recipients ?? []).map((r) => r?.actorId).filter(Boolean))];
+
+// ── Waiting for Night City Map ───────────────────────────────────────────────
+
+// How long the bridge waits for Night City Map's API to appear before giving up.
+export const MAP_WAIT_LIMIT_MS = 60_000;
+
+// Whether to keep waiting for the map's API, given when the wait started and the time now.
+export const keepWaitingForMap = (startedAt, now, limitMs = MAP_WAIT_LIMIT_MS) => now - startedAt < limitMs;

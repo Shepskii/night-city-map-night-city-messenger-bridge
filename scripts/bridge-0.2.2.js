@@ -1,7 +1,7 @@
 // The ?v= queries bust the browser cache for these files on each release, like this file's versioned name.
 import { messagePool, resolvePersonality } from "./messages.js?v=0.2.2";
 import {
-  isPerCharacterReward, mailSubject, pushTargets, parseReward, riskLevel, splitReward, stillOwed, settlePayment,
+  isPerCharacterReward, mailSubject, pushTargets, parseReward, riskLevel, splitReward, stillOwed, settlePayment, keepWaitingForMap,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
 } from "./logic.js?v=0.2.2";
 
@@ -881,9 +881,17 @@ const COMPLETION_CHECK_MS = 5000;
 Hooks.once("ready", () => {
   document.addEventListener("click", handleMapLocationClick, true);
 
-  // The map's API may be published after this hook runs, so keep trying until the click wrapper attaches.
+  // The map's API may be published after this hook runs, so keep trying until the click wrapper
+  // attaches, for up to a minute: a map that is disabled or failed to load never publishes it.
   if (!wrapMapActions()) {
-    const retry = setInterval(() => { if (wrapMapActions()) clearInterval(retry); }, 1000);
+    const startedAt = Date.now();
+    const retry = setInterval(() => {
+      if (wrapMapActions()) clearInterval(retry);
+      else if (!keepWaitingForMap(startedAt, Date.now())) {
+        clearInterval(retry);
+        console.warn(`${MODULE_ID} | Stopped waiting for Night City Map's API. Emails that come from map clicks (new gigs, night market access and requests) will not be sent this session.`);
+      }
+    }, 1000);
   }
 
   // The baseline is taken now; changes are acted on once Foundry has settled.
