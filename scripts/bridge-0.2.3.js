@@ -1,11 +1,11 @@
 // The ?v= queries bust the browser cache for these files on each release, like this file's versioned name.
-import { messagePool, resolvePersonality } from "./messages.js?v=0.2.2";
+import { messagePool, resolvePersonality } from "./messages.js?v=0.2.3";
 import {
   html, isPerCharacterReward, mailSubject, pushTargets, parseReward, riskLevel, keepWaitingForMap,
   completionShares, sharesOwed, settlePayment, paymentRetries, unpaidWhisper,
   statusTransitions, addedGigEvents, collectMarketAccessChanges, marketEligibilitySignature, planMarketAccess,
   mergeMarketAccess, writeMapStateInTurn,
-} from "./logic.js?v=0.2.2";
+} from "./logic.js?v=0.2.3";
 
 const MODULE_ID = "night-city-map-night-city-messenger-bridge";
 const SHARE_FIXERS_SETTING = "shareFixers";
